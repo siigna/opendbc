@@ -23,12 +23,27 @@ class CarControllerParams:
   LKAS_MAX_TORQUE = 1               # A value of 1 is easy to overpower
   STEER_THRESHOLD = 1.0
 
+  # Leaf ProPILOT longitudinal via leaf-gw. Friction braking (0x1C3) blends in below
+  # PROPILOT_ACCEL_MIN with StarPilot's (unverified) pressure gain.
+  # 0x2B0 T: higher = more deceleration. accel -> T is the median of 37 stock Leafs'
+  # ICC logs (commaCarSegments, accel from wheel speed); PROVISIONAL until bench-tested.
+  ACCEL_MIN = -3.5
+  ACCEL_BP = [-0.78, -0.45, -0.11, -0.04, 0.0, 0.05, 0.09, 0.59, 0.79]
+  T_BP = [2784, 2720, 2656, 2592, 2528, 2464, 2400, 2336, 2272]
+  PROPILOT_ACCEL_MIN = ACCEL_BP[0]   # below this, friction brake
+  ACCEL_MAX = PROPILOT_ACCEL_MAX = ACCEL_BP[-1]
+  PROPILOT_INACTIVE_RAW = 2595  # stock idle frame
+  PROPILOT_BRAKE_RAW = 3415     # stock friction-brake marker
+  BRAKE_MAX = 659
+  BRAKE_GAIN = 264.0
+
   def __init__(self, CP):
     pass
 
 
 class NissanSafetyFlags(IntFlag):
   ALT_EPS_BUS = 1
+  LONG_CONTROL = 2
 
 
 class Footnote(Enum):

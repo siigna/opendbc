@@ -504,6 +504,8 @@ typedef struct {
   bool hyundai_canfd_lka_steer_msg_alt;
 
   bool nissan_alt_eps;
+  bool nissan_leaf_long;
+  bool nissan_gw_inline;
 
   bool subaru_gen2;
   bool subaru_pg_reversed_driver_torque;

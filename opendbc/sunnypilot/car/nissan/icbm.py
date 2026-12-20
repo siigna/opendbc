@@ -46,6 +46,8 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
     self.ICBM = CC_SP.intelligentCruiseButtonManagement
     self.frame = frame
     self.last_button_frame = last_button_frame
+    # openpilot longitudinal owns speed; never spoof set/res then (ICBM is also unavailable)
+    send_req = SendButtonState.none if self.CP.openpilotLongitudinalControl else self.ICBM.sendButton
 
     buttons = {b: CS.cruise_throttle_msg[b] for b in REPLAY_BUTTONS}
     pressed = [b for b in REPLAY_BUTTONS if buttons[b] and not self.prev_buttons[b]]
@@ -59,7 +61,7 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
         send_button = "CANCEL_BUTTON"
 
     else:
-      if self.button_send_state == ButtonSendState.IDLE and (self.queued_buttons or self.ICBM.sendButton != SendButtonState.none):
+      if self.button_send_state == ButtonSendState.IDLE and (self.queued_buttons or send_req != SendButtonState.none):
         self.button_send_state = ButtonSendState.RELEASE
 
       if self.button_send_state != ButtonSendState.IDLE:
@@ -69,8 +71,8 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
       if self.button_send_state == ButtonSendState.RELEASE:
         send_button = "NO_BUTTON_PRESSED"
         if (self.frame - self.last_button_frame) * DT_CTRL >= 0.06:
-          if not self.queued_buttons and self.ICBM.sendButton != SendButtonState.none:
-            self.queued_buttons.append(BUTTONS[self.ICBM.sendButton])
+          if not self.queued_buttons and send_req != SendButtonState.none:
+            self.queued_buttons.append(BUTTONS[send_req])
           if self.queued_buttons:
             self.button_send_state = ButtonSendState.PRESS
             self.last_button_frame = self.frame

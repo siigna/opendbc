@@ -19,7 +19,6 @@
 #define NISSAN_PRO_PILOT_RX_CHECKS(alt_eps_bus)                                                                                                      \
   {.msg = {{0x1B6, alt_eps_bus, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
-
 static const AngleSteeringLimits NISSAN_STEERING_LIMITS = {
   .max_angle = 60000,  // 600 deg, reasonable limit
   .angle_deg_to_can = 100.0f,
@@ -32,6 +31,22 @@ static const AngleSteeringLimits NISSAN_STEERING_LIMITS = {
     {5.f, 3.5f, .4f},
   },
 };
+
+#define NISSAN_GW_BUS 2
+
+// leaf-gw heartbeat (0x5FF): 'L' 'G' 'W' version status counter 0 checksum, with
+// checksum = (0xFF + sum of bytes 0..6) & 0xFF. Status bit 0 is INLINE: the
+// gateway is bridging Chassis CAN and will act on our commands. A gateway that
+// is still waiting (its relay closed) sends the heartbeat too, with INLINE clear
+static bool nissan_gw_heartbeat_inline(const CANPacket_t *msg) {
+  uint8_t sum = 0xFFU;
+  for (int i = 0; i < 7; i++) {
+    sum += msg->data[i];
+  }
+  bool valid = (msg->data[0] == (uint8_t)'L') && (msg->data[1] == (uint8_t)'G') && (msg->data[2] == (uint8_t)'W') &&
+               (msg->data[7] == sum);
+  return valid && GET_BIT(msg, 32U);
+}
 
 // Nissan's angle signal is inverted around 1310 degrees
 static int nissan_flip_angle(uint32_t angle) {
@@ -90,9 +105,32 @@ static void nissan_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0x1B6U, safety_setup.nissan_alt_eps ? 2U : 1U)) {
     safety.acc_main_on = GET_BIT(msg, 36U);
   }
+
+  // leaf-gw longitudinal: no controls until the gateway reports INLINE, and none
+  // once it stops reporting it (the heartbeat going silent is the rx check's job)
+  if (safety_setup.nissan_leaf_long) {
+    if (msg_matches(msg, 0x5ffU, NISSAN_GW_BUS)) {
+      safety_setup.nissan_gw_inline = nissan_gw_heartbeat_inline(msg);
+    }
+    if (!safety_setup.nissan_gw_inline) {
+      exit_controls();
+    }
+  }
 }
 
+// leaf-gw longitudinal: openpilot sends the real 0x2B0 (propulsion/regen) and
+// 0x1C3 (friction brake) on the gateway's control bus (V-CAN). Bound them with
+// the shared longitudinal helpers; the gateway re-emits onto Chassis CAN and keeps
+// stock AEB by magnitude arbitration.
 static bool nissan_tx_hook(const CANPacket_t *msg) {
+  const LongitudinalLimits NISSAN_LONG_LIMITS = {
+    // 0x2B0 T is a decel-up scale: "gas" here is just the bounded command range
+    .max_gas = 3415,       // PROPILOT_BRAKE_RAW (stock friction-brake marker, most decel)
+    .min_gas = 2272,       // most acceleration openpilot may request (~+0.8 m/s^2)
+    .inactive_gas = 2595,  // PROPILOT_INACTIVE_RAW (stock idle frame)
+    .max_brake = 659,      // 0x1C3 pressure ceiling (0.5-count units)
+  };
+
   bool tx = true;
   bool violation = false;
 
@@ -114,6 +152,23 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // leaf-gw propulsion/regen request (0x2B0); only in the TX list with the LONG flag
+  if (msg->addr == 0x2b0U) {
+    // T = data[2] << 4 | data[1] low nibble (inverted copy in data[1] high nibble + data[0])
+    int command = (msg->data[2] << 4) | (msg->data[1] & 0x0FU);
+    if (longitudinal_gas_checks(command, NISSAN_LONG_LIMITS)) {
+      violation = true;
+    }
+  }
+
+  // leaf-gw friction-brake request (0x1C3)
+  if (msg->addr == 0x1c3U) {
+    int pressure = ((msg->data[0] & 0x3FU) << 4) | (msg->data[1] >> 4);
+    if (longitudinal_brake_checks(pressure, NISSAN_LONG_LIMITS)) {
+      violation = true;
+    }
+  }
+
   if (violation) {
     tx = false;
   }
@@ -127,6 +182,16 @@ static safety_config nissan_init(uint16_t param) {
     {0x2b1, 0, 8, .check_relay = true},   // PROPILOT_HUD
     {0x4cc, 0, 8, .check_relay = true},   // PROPILOT_HUD_INFO_MSG
     {0x239, 2, 8, .check_relay = true}    // CRUISE_THROTTLE (Leaf)
+  };
+
+  // Leaf longitudinal adds the real 0x2B0/0x1C3 on the leaf-gw control bus.
+  static const CanMsg NISSAN_TX_MSGS_LEAF_LONG[] = {
+    {0x169, 0, 8, .check_relay = true},   // LKAS
+    {0x2b1, 0, 8, .check_relay = true},   // PROPILOT_HUD
+    {0x4cc, 0, 8, .check_relay = true},   // PROPILOT_HUD_INFO_MSG
+    {0x239, 2, 8, .check_relay = true},   // CRUISE_THROTTLE (Leaf)
+    {0x2b0, NISSAN_GW_BUS, 8, .check_relay = false},  // ADAS propulsion/regen
+    {0x1c3, NISSAN_GW_BUS, 8, .check_relay = false},  // ADAS friction brake
   };
 
   static const CanMsg NISSAN_TX_MSGS_XTRAIL[] = {
@@ -158,16 +223,30 @@ static safety_config nissan_init(uint16_t param) {
     NISSAN_COMMON_RX_CHECKS
   };
 
+  // Leaf longitudinal also requires the leaf-gw heartbeat (0x5FF, 50 Hz) on the
+  // gateway bus: no gateway installed or alive -> rx checks fail -> no control.
+  static RxCheck nissan_leaf_long_rx_checks[] = {
+    NISSAN_COMMON_RX_CHECKS
+    {.msg = {{0x5ff, NISSAN_GW_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // LEAF_GW_HEARTBEAT
+  };
+
   // EPS Location. false = V-CAN, true = C-CAN
   const uint16_t NISSAN_PARAM_ALT_EPS_BUS = 1;
+  const uint16_t NISSAN_PARAM_LEAF_LONG = 2;
 
   const uint16_t NISSAN_PARAM_SP_LEAF = 1;
 
   safety_setup.nissan_alt_eps = GET_FLAG(param, NISSAN_PARAM_ALT_EPS_BUS);
   const bool nissan_leaf = GET_FLAG(safety_setup.current_safety_param_sp, NISSAN_PARAM_SP_LEAF);
+  const bool nissan_leaf_long = nissan_leaf && GET_FLAG(param, NISSAN_PARAM_LEAF_LONG);
+  safety_setup.nissan_leaf_long = nissan_leaf_long;
+  safety_setup.nissan_gw_inline = false;
 
   safety_config ret;
-  if (nissan_leaf) {
+  if (nissan_leaf_long) {
+    SET_TX_MSGS(NISSAN_TX_MSGS_LEAF_LONG, ret);
+    SET_RX_CHECKS(nissan_leaf_long_rx_checks, ret);
+  } else if (nissan_leaf) {
     SET_TX_MSGS(NISSAN_TX_MSGS_LEAF, ret);
     SET_RX_CHECKS(nissan_leaf_rx_checks, ret);
   } else if (safety_setup.nissan_alt_eps) {

@@ -6,7 +6,7 @@ from opendbc.sunnypilot.car.nissan.values import NissanSafetyFlagsSP
 from opendbc.car.structs import CarParams
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.libsafety import libsafety_py
-from opendbc.safety.tests.common import CANPackerSafety
+from opendbc.safety.tests.common import CANPackerSafety, make_msg
 class TestNissanSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
 
   DBC = "nissan_x_trail_2017_generated"
@@ -147,5 +147,160 @@ class TestNissanLeafSafety(TestNissanSafety):
         args = {} if btn is None else {btn: 1}
         tx = self._tx(self._acc_button_cmd(**args))
         self.assertEqual(tx, should_tx)
+
+class TestNissanLeafLongSafety(TestNissanLeafSafety):
+  """Leaf longitudinal via the leaf-gw gateway. openpilot TXes the real
+  0x2B0 / 0x1C3 on the control bus (V-CAN); panda bounds them with the shared
+  longitudinal helpers and gates on controls_allowed + gas-not-pressed."""
+
+  TX_MSGS = [[0x169, 0], [0x2b1, 0], [0x4cc, 0], [0x239, 2], [0x2b0, 2], [0x1c3, 2]]
+
+  # mirrors CarControllerParams / modes/nissan.h NISSAN_LONG_LIMITS
+  GW_BUS = 2
+  MAX_GAS = 3415
+  MIN_GAS = 2272
+  INACTIVE_GAS = 2595
+  MAX_BRAKE = 659
+
+  def setUp(self):
+    self.packer = CANPackerSafety("nissan_leaf_2018_generated")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(NissanSafetyFlagsSP.LEAF)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.nissan, NissanSafetyFlags.LONG_CONTROL)
+    self.safety.init_tests()
+    self._rx(self._heartbeat_msg())  # an inline gateway: without it nothing is allowed
+
+  def _accel_msg(self, command, active=True):
+    t = int(command)
+    inverse = (~t) & 0xFFF
+    dat = bytes([
+      inverse & 0xFF,
+      (((inverse >> 8) & 0xF) << 4) | (t & 0xF),
+      (t >> 4) & 0xFF,
+      0xAC, 0x5B if active else 0x1B, 0x00, 0x0E, 0x03,
+    ])
+    return make_msg(self.GW_BUS, 0x2b0, 8, dat)
+
+  def _brake_msg(self, pressure, active=True, brake_mode=False):
+    pressure = int(pressure)
+    dat = bytearray(8)
+    dat[0] = (pressure >> 4) & 0x3F
+    dat[1] = (pressure & 0xF) << 4
+    dat[4] = 0x64
+    dat[5] = (0x80 if active else 0) | (0x04 if brake_mode else 0)
+    dat[6] = 0xFF
+    dat[7] = (0x01 + 0xC3 + sum(dat[:7])) & 0xFF
+    return make_msg(self.GW_BUS, 0x1c3, 8, bytes(dat))
+
+  def test_leaf_gas_limits(self):
+    self.safety.set_controls_allowed(True)
+    for cmd in range(0, 4096, 32):
+      should_tx = self.MIN_GAS <= cmd <= self.MAX_GAS
+      self.assertEqual(should_tx, self._tx(self._accel_msg(cmd)), msg=f"gas={cmd}")
+
+  def test_leaf_brake_limits(self):
+    self.safety.set_controls_allowed(True)
+    for p in range(0, 1024, 16):
+      should_tx = p <= self.MAX_BRAKE
+      self.assertEqual(should_tx, self._tx(self._brake_msg(p, active=p > 0, brake_mode=p > 0)), msg=f"brake={p}")
+
+  def test_leaf_disengaged_requires_inactive(self):
+    self.safety.set_controls_allowed(False)
+    # only the inactive no-op may go out
+    self.assertTrue(self._tx(self._accel_msg(self.INACTIVE_GAS, active=False)))
+    self.assertTrue(self._tx(self._brake_msg(0, active=False)))
+    self.assertFalse(self._tx(self._accel_msg(2400)))
+    self.assertFalse(self._tx(self._accel_msg(self.MIN_GAS)))
+    self.assertFalse(self._tx(self._brake_msg(200)))
+
+  def test_leaf_gas_pressed_blocks(self):
+    # driver on the accelerator -> longitudinal not allowed even if engaged
+    self.safety.set_controls_allowed(True)
+    self.safety.set_gas_pressed_prev(True)
+    self.assertFalse(self._tx(self._accel_msg(2400)))
+    self.assertTrue(self._tx(self._accel_msg(self.INACTIVE_GAS, active=False)))
+
+  def _heartbeat_msg(self, counter=0, status=0x01):
+    dat = bytearray(b"LGW\x01") + bytes([status, counter & 0xF, 0])
+    return make_msg(self.GW_BUS, 0x5ff, 8, bytes(dat) + bytes([(0xFF + sum(dat)) & 0xFF]))
+
+  def test_leaf_gateway_must_be_inline(self):
+    # a waiting gateway (status 00) sends the heartbeat too: no controls until INLINE
+    self._hooks(NissanSafetyFlagsSP.LEAF, NissanSafetyFlags.LONG_CONTROL)
+    for _ in range(3):
+      self.safety.set_controls_allowed(True)
+      self._rx(self._heartbeat_msg(status=0x00))
+      self.assertFalse(self.safety.get_controls_allowed())
+    # ... and engaging cruise while it waits allows nothing
+    self._rx(self._pcm_status_msg(False))
+    self._rx(self._pcm_status_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._accel_msg(2400)))
+
+    # inline: cruise engaging now allows controls
+    self._rx(self._heartbeat_msg(status=0x01))
+    self._rx(self._pcm_status_msg(False))
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self._tx(self._accel_msg(2400)))
+
+    # OP_ACTIVE (bit 1) alone is not INLINE; neither is a frame with a bad checksum
+    for msg in (self._heartbeat_msg(status=0x02), make_msg(self.GW_BUS, 0x5ff, 8, b"LGW\x01\x01\x00\x00\x00")):
+      self._rx(self._heartbeat_msg(status=0x01))
+      self.safety.set_controls_allowed(True)
+      self._rx(msg)
+      self.assertFalse(self.safety.get_controls_allowed())
+
+    # readiness lost: the next frame of anything drops controls
+    self._rx(self._heartbeat_msg(status=0x01))
+    self.safety.set_controls_allowed(True)
+    self._rx(self._heartbeat_msg(status=0x00))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._accel_msg(2400)))
+
+  def test_leaf_stock_frames(self):
+    # golden stock ZE1 frames decode to the limits: idle == inactive, brake marker == min
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(make_msg(self.GW_BUS, 0x2b0, 8, bytes.fromhex("dc53a2ac1b000e03"))))
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(make_msg(self.GW_BUS, 0x2b0, 8, bytes.fromhex("a827d5ac5b000e09"))))
+
+  def test_rx_checks_unused_msgs(self):
+    self._hooks(NissanSafetyFlagsSP.LEAF, NissanSafetyFlags.LONG_CONTROL)  # as setUp left it, before the heartbeat
+    super().test_rx_checks_unused_msgs()
+
+  def _rx_seen(self):
+    return [self.safety.safety_a.state.rx_status[i].msg_seen for i in range(self.safety.get_rx_checks_len())]
+
+  def _hooks(self, param_sp, param):
+    self.safety.set_current_safety_param_sp(param_sp)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.nissan, param)
+
+  def test_leaf_gateway_heartbeat_required(self):
+    # long mode monitors the heartbeat as an rx check: if it stops, panda's rx checks
+    # go invalid and controls_allowed drops, so no gateway -> no longitudinal
+    self._hooks(NissanSafetyFlagsSP.LEAF, NissanSafetyFlags.LONG_CONTROL)
+    before = self._rx_seen()
+    self.assertTrue(self._rx(self._heartbeat_msg()))
+    self.assertEqual(sum(self._rx_seen()) - sum(before), 1)
+    # ... only on the gateway bus
+    self._hooks(NissanSafetyFlagsSP.LEAF, NissanSafetyFlags.LONG_CONTROL)
+    self._rx(make_msg(0, 0x5ff, 8, bytes(8)))
+    self.assertEqual(sum(self._rx_seen()), 0)
+    # ... and not at all without the LONG flag (lateral-only Leafs need no gateway)
+    self._hooks(NissanSafetyFlagsSP.LEAF, 0)
+    self._rx(self._heartbeat_msg())
+    self.assertEqual(sum(self._rx_seen()), 0)
+
+  def test_long_flag_needs_leaf(self):
+    # LONG_CONTROL without the sunnypilot LEAF flag must not open 0x2B0/0x1C3
+    self.safety.set_current_safety_param_sp(NissanSafetyFlagsSP.DEFAULT)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.nissan, NissanSafetyFlags.LONG_CONTROL)
+    self.safety.init_tests()
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._accel_msg(self.INACTIVE_GAS, active=False)))
+    self.assertFalse(self._tx(self._brake_msg(0, active=False)))
+
+
 if __name__ == "__main__":
   unittest.main()

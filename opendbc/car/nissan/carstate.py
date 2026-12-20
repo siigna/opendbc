@@ -25,6 +25,11 @@ class CarState(CarStateBase, CarStateExt):
     self.shifter_values = can_define.dv["GEARBOX"]["GEAR_SHIFTER"]
 
     self.distance_button = 0
+    # leaf-gw: T the car is acting on (from 0x180), and the controller's follow-check result
+    self.leaf_feedback = None
+    self.gw_follow_fault = False
+    self._feedback_ts = 0
+    self._feedback_age = 0
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -131,6 +136,16 @@ class CarState(CarStateBase, CarStateExt):
     if self.CP.carFingerprint != CAR.NISSAN_ALTIMA:
       self.lkas_hud_msg = copy.copy(cp_adas.vl["PROPILOT_HUD"])
       self.lkas_hud_info_msg = copy.copy(cp_adas.vl["PROPILOT_HUD_INFO_MSG"])
+
+    if self.CP.openpilotLongitudinalControl and self.CP.carFingerprint in (CAR.NISSAN_LEAF, CAR.NISSAN_LEAF_IC):
+      cp_fb = cp if self.CP.carFingerprint == CAR.NISSAN_LEAF else cp_cam
+      d = cp_fb.vl["PROPULSION_FEEDBACK"]["D"]
+      ts = cp_fb.ts_nanos["PROPULSION_FEEDBACK"]["D"]
+      self._feedback_age = 0 if ts != self._feedback_ts else self._feedback_age + 1
+      self._feedback_ts = ts
+      self.leaf_feedback = (2067.1 - d) / 0.796 if (ts and self._feedback_age <= 5) else None
+      # the gateway sends its heartbeat from power-on; only INLINE says it is bridging Chassis CAN
+      ret.accFaulted = self.gw_follow_fault or not cp_adas.vl["LEAF_GW_HEARTBEAT"]["INLINE"]
 
     CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
