@@ -506,6 +506,8 @@ typedef struct {
   bool nissan_alt_eps;
   bool nissan_leaf_long;
   bool nissan_gw_inline;
+  bool nissan_gw_mirror;         // leaf-gw is sending the ADAS unit its copy of the request (0x2F9)
+  uint32_t nissan_gw_mirror_ts;  // when the heartbeat last said so
 
   bool subaru_gen2;
   bool subaru_pg_reversed_driver_torque;

@@ -111,6 +111,8 @@ static void nissan_rx_hook(const CANPacket_t *msg) {
   if (safety_setup.nissan_leaf_long) {
     if (msg_matches(msg, 0x5ffU, NISSAN_GW_BUS)) {
       safety_setup.nissan_gw_inline = nissan_gw_heartbeat_inline(msg);
+      safety_setup.nissan_gw_mirror = safety_setup.nissan_gw_inline && GET_BIT(msg, 34U);
+      safety_setup.nissan_gw_mirror_ts = safety_ts;
     }
     if (!safety_setup.nissan_gw_inline) {
       exit_controls();
@@ -174,6 +176,19 @@ static bool nissan_tx_hook(const CANPacket_t *msg) {
   }
 
   return tx;
+}
+
+// 0x2F9 is the car's copy of the 0x2B0 request, relayed onto V-CAN. The ADAS unit drops ICC within 0.2 s when
+// it stops matching what it sent, which is what happens when leaf-gw substitutes. So while the gateway's
+// heartbeat has MIRROR set (status bit 2), the gateway sends the ADAS unit a 0x2F9 built from the ADAS unit's
+// own request on this bus, and the car's must not reach it as well. A heartbeat older than
+// NISSAN_GW_MIRROR_MAX_AGE (five periods) no longer counts: a gateway that went quiet sends nothing, and the
+// car's copy goes through again.
+#define NISSAN_GW_MIRROR_MAX_AGE 100000U  // us
+static bool nissan_fwd_hook(int bus_num, int addr) {
+  bool mirror = safety_setup.nissan_leaf_long && safety_setup.nissan_gw_mirror &&
+                (safety_get_ts_elapsed(safety_ts, safety_setup.nissan_gw_mirror_ts) < NISSAN_GW_MIRROR_MAX_AGE);
+  return mirror && (bus_num == 0) && (addr == 0x2f9);
 }
 
 static safety_config nissan_init(uint16_t param) {
@@ -241,6 +256,7 @@ static safety_config nissan_init(uint16_t param) {
   const bool nissan_leaf_long = nissan_leaf && GET_FLAG(param, NISSAN_PARAM_LEAF_LONG);
   safety_setup.nissan_leaf_long = nissan_leaf_long;
   safety_setup.nissan_gw_inline = false;
+  safety_setup.nissan_gw_mirror = false;
 
   safety_config ret;
   if (nissan_leaf_long) {
@@ -264,6 +280,7 @@ static const safety_hooks nissan_hooks = {
   .init = nissan_init,
   .rx = nissan_rx_hook,
   .tx = nissan_tx_hook,
+  .fwd = nissan_fwd_hook,
 };
 
 #endif  // SAFETY_MODES_NISSAN_H

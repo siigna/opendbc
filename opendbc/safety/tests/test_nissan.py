@@ -258,6 +258,48 @@ class TestNissanLeafLongSafety(TestNissanLeafSafety):
     self.assertFalse(self.safety.get_controls_allowed())
     self.assertFalse(self._tx(self._accel_msg(2400)))
 
+  def test_leaf_gateway_mirror_blocks_the_cars_request_copy(self):
+    # 0x2F9 (the car's copy of the 0x2B0 request) reaches the ADAS unit from exactly one sender: the car, or the
+    # gateway while its heartbeat has MIRROR (status bit 2) set
+    def fwd(bus=0, addr=0x2f9):
+      self._rx(self._pcm_status_msg(False))  # any frame: the forward decision follows an rx, which sets the time
+      return self.safety.safety_fwd_hook(bus, addr)
+
+    self._hooks(NissanSafetyFlagsSP.LEAF, NissanSafetyFlags.LONG_CONTROL)
+    self.safety.set_timer(1_000_000)
+    self.assertEqual(2, fwd())
+    for status, blocked in ((0x01, False), (0x05, True), (0x07, True), (0x04, False), (0x03, False), (0x05, True)):
+      self._rx(self._heartbeat_msg(status=status))
+      self.assertEqual(-1 if blocked else 2, fwd(), f"{status=:#x}")
+      # nothing else is held back, in either direction
+      for bus, addr in ((0, 0x2f8), (0, 0x2fa), (0, 0x180), (0, 0x285), (2, 0x2f9), (2, 0x2b0), (2, 0x1c3)):
+        self.assertEqual(2 if bus == 0 else 0, fwd(bus, addr), f"{status=:#x} {bus=} {addr=:#x}")
+
+    # the heartbeat goes quiet: the car's copy is let through again after five periods
+    self.safety.set_timer(1_000_000 + 99_999)
+    self.assertEqual(-1, fwd())
+    self.safety.set_timer(1_000_000 + 100_000)
+    self.assertEqual(2, fwd())
+    # ... and held back again with the next heartbeat; a bad checksum is no heartbeat
+    self._rx(self._heartbeat_msg(status=0x05))
+    self.assertEqual(-1, fwd())
+    self._rx(make_msg(self.GW_BUS, 0x5ff, 8, b"LGW\x01\x05\x00\x00\x00"))
+    self.assertEqual(2, fwd())
+
+    # across the timer's wrap
+    self.safety.set_timer(0xFFFFFFFF - 50_000)
+    self._rx(self._heartbeat_msg(status=0x05))
+    self.safety.set_timer(40_000)
+    self.assertEqual(-1, fwd())
+    self.safety.set_timer(60_000)
+    self.assertEqual(2, fwd())
+
+    # without the LONG flag the gateway is not listened to: always forwarded
+    self._hooks(NissanSafetyFlagsSP.LEAF, 0)
+    self._rx(self._heartbeat_msg(status=0x05))
+    self.assertEqual(2, fwd())
+    self._hooks(NissanSafetyFlagsSP.LEAF, NissanSafetyFlags.LONG_CONTROL)
+
   def test_leaf_stock_frames(self):
     # golden stock ZE1 frames decode to the limits: idle == inactive, brake marker == min
     self.safety.set_controls_allowed(False)
