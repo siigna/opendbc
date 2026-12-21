@@ -91,7 +91,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         raw_accel = CarControllerParams.PROPILOT_INACTIVE_RAW
 
       brake_pressure = round(max(0.0, CarControllerParams.PROPILOT_ACCEL_MIN - accel) * CarControllerParams.BRAKE_GAIN) if brake_mode else 0
-      if stopping and CS.out.vEgo < self.CP.vEgoStopping:
+      if stopping and CS.out.vEgo < CarControllerParams.V_EGO_STOPPING:
         brake_pressure = CarControllerParams.BRAKE_MAX
       brake_pressure = int(np.clip(brake_pressure, 0, CarControllerParams.BRAKE_MAX))
 

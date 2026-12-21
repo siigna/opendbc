@@ -36,6 +36,7 @@ class CarControllerParams:
   PROPILOT_BRAKE_RAW = 3415     # stock friction-brake marker
   BRAKE_MAX = 659
   BRAKE_GAIN = 264.0
+  V_EGO_STOPPING = 0.5  # m/s; CarParams.vEgoStopping is deprecated on this base
 
   def __init__(self, CP):
     pass

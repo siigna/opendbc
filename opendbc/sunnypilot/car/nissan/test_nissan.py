@@ -13,7 +13,7 @@ from opendbc.can import CANPacker, CANParser
 from opendbc.car import CanData, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.nissan.carcontroller import FollowMonitor
-from opendbc.car.nissan.nissancan import LEAF_FEEDBACK_ADDR, LEAF_GW_HEARTBEAT, LEAF_LONG_BUS, create_accel_command
+from opendbc.car.nissan.nissancan import LEAF_FEEDBACK_ADDR, LEAF_GW_HEARTBEAT, LEAF_LONG_BUS, create_accel_command, create_brake_command
 from opendbc.car.nissan.values import CAR, CarControllerParams, NissanSafetyFlags
 from opendbc.sunnypilot.car.nissan.values import NissanSafetyFlagsSP
 
@@ -117,6 +117,15 @@ class TestNissanLeafLongitudinal(unittest.TestCase):
     by_addr = {(addr, bus): dat for addr, dat, bus in sends}
     # disengaged: the stock idle frame (counter nibble aside)
     self.assertEqual(by_addr[(0x2b0, 2)].hex(), "dc53a2ac1b001e03")
+
+  @parameterized("car_name", [(c,) for c in LEAFS])
+  def test_stopping_holds_max_brake(self, car_name):
+    # CarParams.vEgoStopping is deprecated on this base: reading it crashed card at the first stop
+    CI = get_interface(car_name, True)
+    CC = structs.CarControl(enabled=True, latActive=True, longActive=True)
+    CC.actuators.longControlState = structs.CarControl.Actuators.LongControlState.stopping
+    by_addr = {addr: dat for addr, dat, _ in run(CI, CC, structs.CarControlSP(), 1)}
+    self.assertEqual(by_addr[0x1c3], create_brake_command(CarControllerParams.BRAKE_MAX, 0, True, True).dat)
 
   @parameterized("car_name, alpha_long", [(c, a) for c in LEAFS for a in (True, False)])
   def test_no_long_frames_without_long(self, car_name, alpha_long):
